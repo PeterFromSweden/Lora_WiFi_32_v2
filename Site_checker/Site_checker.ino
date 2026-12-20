@@ -5,6 +5,7 @@
 #include <HTTPClient.h>
 #include <Wire.h>
 #include "ExtendedDisplay.h"
+#include <vector>
 
 #include "Credentials.h"
 // Credentials.h should contain the following:
@@ -15,6 +16,16 @@
 ExtendedDisplay display(ArialMT_Plain_16, 16);
 bool ledBlink = false;
 
+const int FETCH_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const int ALTERNATE_MS = 10 * 1000;           // weather <-> sopor every 10 s
+
+// Screens from the last good fetch (used only when there is no warning)
+std::vector<String> weatherLines;
+std::vector<String> soporLines;
+
+std::vector<String> toLines(JsonArray arr);
+void showLines(const std::vector<String> &lines);
+
 void setup() {
   Serial.begin(115200);
   delay(100);
@@ -24,14 +35,14 @@ void setup() {
   //VextOutput(true);
   // Initialize OLED display
   display.init();
-  display.println("FW 1.0.1");
+  display.println("FW 1.1.0");
   delay(1000);
 }
 
 void loop() {
-  // Your main code here
-  fetchAndDisplayWeather();
-  int timeToGo = 10 * 60 * 1000; // 10 minutes
+  fetchAndDisplay();
+  int timeToGo = FETCH_INTERVAL_MS;
+  bool showingSopor = false;
   while(timeToGo > 0) {
     if( ledBlink ) {
       digitalWrite(LED, 1); // 1 = ON, 0 = OFF
@@ -39,6 +50,17 @@ void loop() {
       digitalWrite(LED, 0); // 1 = ON, 0 = OFF
       sleepDelay(1000 - 20);
       timeToGo -= 1000;
+    }
+    else if( !soporLines.empty() )
+    {
+      // No warning: alternate weather and next waste collection
+      int step = min(ALTERNATE_MS, timeToGo);
+      sleepDelay(step);
+      timeToGo -= step;
+      if( timeToGo > 0 ) {
+        showingSopor = !showingSopor;
+        showLines(showingSopor ? soporLines : weatherLines);
+      }
     }
     else
     {
@@ -96,9 +118,7 @@ int httpGetWithRetry(HTTPClient &http, int retries = 3) {
   return code;
 }
 
-void fetchAndDisplayWeather() {
-  static int displayCount = 0;
-
+void fetchAndDisplay() {
   // Etablish WiFi
   connectToWifi();
   if (WiFi.status() != WL_CONNECTED) {
@@ -122,7 +142,11 @@ void fetchAndDisplayWeather() {
   display.clearScreen();
   String payload = http.getString();
   
-  StaticJsonDocument<200> doc;
+  http.end();
+  disconnectWifi();
+
+  // Room for site-check list + weather + sopor (200 was too small)
+  StaticJsonDocument<2048> doc;
   DeserializationError error = deserializeJson(doc, payload);
   
   if (error) {
@@ -130,26 +154,37 @@ void fetchAndDisplayWeather() {
     return;
   }
   
+  weatherLines = toLines(doc["weather"]);
+  soporLines = toLines(doc["sopor"]);   // empty with older router scripts
+
   // Warning or not?
   int warning = doc["warning"];
-  JsonArray toDisplay;
   if( warning )
   {
     ledBlink = true;
-    toDisplay = doc["site-check"];
+    showLines(toLines(doc["site-check"]));
   }
   else
   {
     ledBlink = false;
-    toDisplay = doc["weather"];
+    showLines(weatherLines);
   }
-  
-  // Now we want to display 'toDisplay'
-  if(toDisplay.size() < 4)
+}
+
+std::vector<String> toLines(JsonArray arr) {
+  std::vector<String> lines;
+  for (JsonVariant v : arr) {
+    lines.push_back(v.as<String>());
+  }
+  return lines;
+}
+
+void showLines(const std::vector<String> &lines) {
+  if(lines.size() < 4)
   {
     display.setFont(ArialMT_Plain_24, 21);
   }
-  else if(toDisplay.size() < 5)
+  else if(lines.size() < 5)
   {
     display.setFont(ArialMT_Plain_16, 16);
   }
@@ -157,17 +192,12 @@ void fetchAndDisplayWeather() {
   {
     display.setFont(ArialMT_Plain_10, 9);
   }
-  display.clear();
-  
-  for(const char *item : toDisplay)
+  display.clearScreen();
+  for(const String &line : lines)
   {
-    display.println(item);
+    display.println(line);
   }
   display.display();
-
-  http.end();
-
-  disconnectWifi();
 }
 
 void displayError(String message) {
